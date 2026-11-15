@@ -806,6 +806,28 @@ def is_tax_haven_player(state: GameState, player: int) -> bool:
     )
 
 
+def is_tax_haven_protected_player(state: GameState, player: int) -> bool:
+    """Ce joueur est-il en paradis fiscal, donc intouchable hors de la guerre ?
+
+    Regle dictee : en paradis fiscal, un joueur ne perd pas un territoire a
+    cause d'une revolte, d'une trahison, ni du Trone des Ralliements. Par
+    aucun moyen, en fait, sauf la conquete militaire -- une attaque ou un
+    debarquement. Revolution, chaos, sedition, scission de palier, annexion
+    culturelle, corruption, figement ONU, fondation de Cite commercante,
+    chancellerie integratrice : rien de tout cela ne lui prend du terrain.
+    Le dernier bastion est la pour qu'un joueur accule puisse se refaire :
+    il faut venir le chercher les armes a la main.
+    """
+    return is_tax_haven_player(state, player)
+
+
+def is_tax_haven_protected_territory(state: GameState, territory_id: int) -> bool:
+    """Ce territoire appartient-il a un joueur en paradis fiscal ?"""
+    if not (0 <= territory_id < len(state.territories)):
+        return False
+    return is_tax_haven_protected_player(state, state.territories[territory_id].owner)
+
+
 def is_capital_immune_to_culture_annexation(state: GameState, territory_id: int) -> bool:
     """Une capitale ne s'annexe jamais par un palier culturel.
 
@@ -2518,6 +2540,10 @@ def split_empire_after_milestone(
     Retourne le detail de la scission, ou ``None`` si l'empire etait trop
     petit pour se couper.
     """
+    # Regle dictee : un paradis fiscal ne se coupe pas en deux sur un
+    # palier. Hors de la guerre, il ne perd rien.
+    if is_tax_haven_protected_player(state, player):
+        return None
     owned = [terr for terr in state.territories if terr.owner == player]
     if len(owned) < MILESTONE_SPLIT_MIN_TERRITORIES:
         # Un petit empire n'est pas coupe : il y laisserait l'essentiel.
@@ -3949,6 +3975,11 @@ def choose_owned_contiguous_block(
     nationale de leur proprietaire : revoltes, revolutions et trahisons le
     passent, le chaos mondial non.
     """
+    # Regle dictee : en paradis fiscal, aucun evenement ne prend un
+    # territoire. Revolte, trahison, revolution, chaos, sanction ONU :
+    # tous passent par ici, aucun ne trouve de cible.
+    if is_tax_haven_protected_player(state, player):
+        return []
     owned_ids = [
         terr.id for terr in state.territories
         if terr.owner == player and not is_active_regular_capital(state, terr.id)
@@ -4116,6 +4147,13 @@ def trigger_sanctuary_annexation_event(state: GameState, human_player: int, rng=
     owned = [terr for terr in state.territories if terr.owner == human_player]
     if len(owned) < 2:
         return "ONU annexee par un humain : sanction impossible, empire trop petit."
+    # Regle dictee : un paradis fiscal ne perd pas de territoire hors de la
+    # guerre, meme pour avoir annexe un sanctuaire.
+    if is_tax_haven_protected_player(state, human_player):
+        return (
+            f"Sanctuaire ONU annexe : J{human_player + 1} est en paradis fiscal, "
+            "aucune sanction ne lui prend de territoire."
+        )
 
     event_type = rng.choice(["revolt_new", "revolt_transfer", "chaos"])
 
@@ -4940,6 +4978,9 @@ def get_culture_expansion_target_ids(state: GameState, player: int) -> Set[int]:
                 # compris la ville d'origine d'un paradis fiscal.
                 if is_capital_immune_to_culture_annexation(state, neighbor_id):
                     continue
+                # Ni aucun territoire d'un joueur en paradis fiscal.
+                if is_tax_haven_protected_territory(state, neighbor_id):
+                    continue
                 # Ni le dernier territoire d'un joueur : la culture
                 # n'elimine personne.
                 if is_player_last_territory(state, neighbor_id):
@@ -4955,6 +4996,9 @@ def annex_territory_by_culture(state: GameState, territory_id: int, player: int)
     if state.territories[territory_id].owner in state.commercial_city_players:
         return None
     if is_capital_immune_to_culture_annexation(state, territory_id):
+        return None
+    # Regle dictee : la culture n'entame pas un paradis fiscal.
+    if is_tax_haven_protected_territory(state, territory_id):
         return None
     if is_player_last_territory(state, territory_id):
         return None
@@ -5076,6 +5120,9 @@ def spawn_pending_commercial_cities(state: GameState, rng=random) -> List[str]:
         candidates = [
             terr for terr in candidates
             if not is_player_last_territory(state, terr.id)
+            # Regle dictee : pas de Cite commercante fondee sur le dos
+            # d'un joueur en paradis fiscal.
+            and not is_tax_haven_protected_territory(state, terr.id)
         ]
         if not candidates:
             break
@@ -5151,6 +5198,9 @@ def has_tax_haven_corruption_discount(state: GameState, player: int) -> bool:
 
 def transfer_territory_to_commercial_city(state: GameState, territory_id: int, player: int) -> None:
     if not (0 <= territory_id < len(state.territories)):
+        return
+    # Regle dictee : une Cite commercante ne prend rien a un paradis fiscal.
+    if is_tax_haven_protected_territory(state, territory_id):
         return
     if not can_commercial_city_gain_territory(state, player, territory_id):
         return
@@ -6500,6 +6550,10 @@ def find_ai_wonder_integration_candidates(state: GameState, integrator: int) -> 
                 continue
             if is_commercial_city_player(state, autre):
                 continue
+            # Regle dictee : un paradis fiscal ne s'absorbe pas, il se
+            # conquiert.
+            if is_tax_haven_protected_player(state, autre):
+                continue
             voisines.add(autre)
     return sorted(voisines)
 
@@ -6641,6 +6695,8 @@ def convert_territory_to_sanctuary(state: GameState, territory_id: int, regiment
         or is_regular_capital_territory(state, territory_id)
         # Regle dictee : l'ONU ne raye pas un joueur de la carte.
         or is_player_last_territory(state, territory_id)
+        # Ni ne fige le territoire d'un joueur en paradis fiscal.
+        or is_tax_haven_protected_territory(state, territory_id)
     ):
         return False
     terr = state.territories[territory_id]
@@ -6840,6 +6896,10 @@ def maybe_trigger_sedition_at_end_of_turn(state: GameState, rng=random) -> Optio
             continue
         if terr.id in tax_haven_capitals:
             continue
+        # Regle dictee : aucun territoire d'un paradis fiscal ne fait
+        # sedition, pas seulement sa ville x10.
+        if is_tax_haven_protected_player(state, terr.owner):
+            continue
         if restants.get(terr.owner, 0) <= 1:
             continue
 
@@ -6941,6 +7001,8 @@ def maybe_trigger_empire_event(state: GameState, rng=random) -> List[str]:
                 player in state.nation_players
                 or is_commercial_city_player(state, player)
                 or is_player_immune_to_revolt_by_wonder(state, player)
+                # Regle dictee : le paradis fiscal ne se revolte pas.
+                or is_tax_haven_protected_player(state, player)
             ):
                 skipped_players.append(player)
                 continue
@@ -7021,6 +7083,8 @@ def maybe_trigger_empire_event(state: GameState, rng=random) -> List[str]:
         and not is_commercial_city_player(state, player)
         # Le Conclave de Thyr : son controleur IA n'est jamais la cible.
         and not is_player_immune_to_revolt_by_wonder(state, player)
+        # Regle dictee : ni revolte ni trahison chez un paradis fiscal.
+        and not is_tax_haven_protected_player(state, player)
     ]
     if not active_players:
         event_message = f"Tour {state.turn}: aucun evenement d'empire, aucun joueur actif non immunise."
@@ -8424,11 +8488,14 @@ def get_endless_vein_income(state, player: int) -> int:
 
 def get_rally_throne_target_ids(state, player: int) -> List[int]:
     """Les territoires que le Trone peut rallier : tous ceux des autres,
-    sauf les capitales, les territoires dores et ceux de l'ONU."""
+    sauf les capitales, les territoires dores, ceux de l'ONU et ceux d'un
+    joueur en paradis fiscal (regle dictee : il ne perd rien hors de la
+    guerre, le Trone ne rallie pas chez lui)."""
     return [
         terr.id for terr in state.territories
         if terr.owner != player
         and not is_onu_player(state, terr.owner)
+        and not is_tax_haven_protected_player(state, terr.owner)
         and not is_sanctuary_territory(state, terr.id)
         and not is_any_capital_territory(state, terr.id)
         and terr.id not in state.golden_territory_ids

@@ -581,6 +581,11 @@ def refus_corruption(state: GameState, terr: Territory) -> Optional[str]:
         return "Impossible de corrompre un territoire ONU."
     if regles.is_commercial_city_territory(state, terr.id):
         return "Impossible de corrompre une cite commercante."
+    # Regle dictee : en paradis fiscal, un joueur ne perd un territoire que
+    # par la conquete militaire. L'argent n'y achete rien, pas meme pour une
+    # Cite commercante.
+    if regles.is_tax_haven_protected_territory(state, terr.id):
+        return "Impossible de corrompre le territoire d'un joueur en paradis fiscal."
     if regles.is_last_stand_bonus_territory(state, terr.id) and not current_is_commercial_city:
         return "Impossible de corrompre une capitale en paradis fiscal."
     if current_is_commercial_city and not regles.is_territory_adjacent_to_player(state, terr.id, state.current_player):
@@ -644,6 +649,11 @@ def financer_revolte(state: GameState, terr: Territory, rng=random) -> AchatResu
         return _refus("Revolte impossible : les Cites Commercantes sont immunisees contre les revoltes.")
     if target_player in state.nation_players:
         return _refus("Revolte impossible : les nations sont immunisees contre les revoltes.")
+    if regles.is_tax_haven_protected_player(state, target_player):
+        return _refus(
+            f"Revolte impossible : J{target_player + 1} est en paradis fiscal, "
+            "aucune revolte ne l'atteint."
+        )
     if regles.is_player_immune_to_revolt_by_wonder(state, target_player):
         return _refus(
             f"Revolte impossible : J{target_player + 1} tient le "
