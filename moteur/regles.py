@@ -203,7 +203,9 @@ APOCALYPSE_STAGES = 5
 # freiner un joueur dominant. C'est la construction qui est comptee, pas la
 # possession : une merveille perdue ne rend pas de place, une merveille
 # conquise n'en prend pas. Le Sceau de l'Apocalypse compte pour une, au
-# versement qui le ferme.
+# versement qui le ferme. Mais le Sceau et les merveilles post-apocalypse
+# echappent au plafond : toujours constructibles (cf.
+# is_exempt_from_wonder_build_limit).
 MAX_WONDERS_BUILT_PER_PLAYER = 5
 # L'age de tenebres : tout ce qui se compte est divise par dix. La science
 # deja acquise l'est une fois, seche, au moment ou le sceau se ferme ; la
@@ -4839,6 +4841,19 @@ def has_reached_wonder_build_limit(state: GameState, player: int) -> bool:
     return get_player_wonders_built(state, player) >= MAX_WONDERS_BUILT_PER_PLAYER
 
 
+def is_exempt_from_wonder_build_limit(wonder_type: Optional[str]) -> bool:
+    """Le Sceau de l'Apocalypse et les merveilles post-apocalypse restent
+    toujours constructibles, quel que soit le nombre de merveilles deja
+    baties (regle dictee le 28/11/2026)."""
+    return is_apocalypse_wonder_type(wonder_type) or is_post_apocalypse_wonder_type(wonder_type)
+
+
+def is_blocked_by_wonder_build_limit(state: GameState, player: int, wonder_type: Optional[str]) -> bool:
+    if is_exempt_from_wonder_build_limit(wonder_type):
+        return False
+    return has_reached_wonder_build_limit(state, player)
+
+
 def has_built_wonder_this_turn(state: GameState, player: int) -> bool:
     """Une seule merveille par joueur et par tour.
 
@@ -4859,7 +4874,7 @@ def blocks_second_chancellery(state: GameState, player: int) -> bool:
 
 
 def can_player_build_wonder_type(state: GameState, player: int, wonder_type: str) -> bool:
-    if has_reached_wonder_build_limit(state, player):
+    if is_blocked_by_wonder_build_limit(state, player, wonder_type):
         return False
     if is_post_apocalypse_wonder_type(wonder_type):
         return can_player_build_post_apocalypse_wonder(state, player)

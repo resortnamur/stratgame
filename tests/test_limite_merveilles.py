@@ -116,6 +116,39 @@ class LimiteMerveilles(unittest.TestCase):
         regles.advance_apocalypse_site(self.state, terr.id, 0)
         self.assertEqual(regles.get_player_wonders_built(self.state, 0), 1)
 
+    def test_sceau_constructible_malgre_la_limite(self):
+        self.state.turn = regles.APOCALYPSE_FIRST_TURN
+        self.state.player_wonders_built[0] = LIMITE + 3
+        self.assertIn("apocalypse_seal", regles.get_buildable_wonder_types(self.state, 0))
+        self.state.player_money[0] = 100_000
+        self.state.wonder_construction_turns = {}
+        res = achats.construire_merveille(self.state, self.libres(0)[0], "apocalypse_seal")
+        self.assertTrue(res.ok, res.message)
+
+    def test_post_apocalypse_constructibles_malgre_la_limite(self):
+        self.state.turn = regles.APOCALYPSE_FIRST_TURN
+        terr = self.libres(0)[0]
+        for _ in range(regles.APOCALYPSE_STAGES):
+            regles.advance_apocalypse_site(self.state, terr.id, 0)
+        self.assertTrue(regles.is_apocalypse_active(self.state))
+        self.state.player_wonders_built[0] = LIMITE + 3
+        post = [
+            w for w in regles.WONDER_DEFINITIONS
+            if regles.is_post_apocalypse_wonder_type(w)
+        ]
+        self.assertTrue(post)
+        constructibles = regles.get_buildable_wonder_types(self.state, 0)
+        for w in post:
+            self.assertIn(w, constructibles)
+        # Une merveille ordinaire reste, elle, bloquee.
+        self.assertFalse(any(
+            not regles.is_exempt_from_wonder_build_limit(w) for w in constructibles
+        ))
+        self.state.player_money[0] = 100_000
+        self.state.wonder_construction_turns = {}
+        res = achats.construire_merveille(self.state, self.libres(0)[0], post[0])
+        self.assertTrue(res.ok, res.message)
+
 
 if __name__ == "__main__":
     unittest.main()
