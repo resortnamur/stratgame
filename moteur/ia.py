@@ -172,10 +172,18 @@ def find_ai_attack(state: GameState, rng=random) -> Optional[Tuple[Territory, Te
     for src in state.territories:
         if src.owner != state.current_player:
             continue
+        # Un territoire cle (capitale, +3/+5/mine de diamant, merveille) ne
+        # se vide pas : une conquete n'y laisse qu'un regiment. Il n'attaque
+        # que si, la cible prise, plus aucun voisin ne peut le frapper.
+        key_source = regles.get_ai_territory_importance(state, src.id, state.current_player) > 0
 
         for neighbor_id in src.neighbors:
             dst = state.territories[neighbor_id]
             if dst.owner == state.current_player:
+                continue
+            if key_source and regles.get_ai_attack_force_threat(
+                state, src, state.current_player, exclude_ids=(dst.id,),
+            ) > 0:
                 continue
             if offensive_target is not None and dst.owner != offensive_target:
                 continue
@@ -474,11 +482,11 @@ def compute_ai_move_target(state: GameState, rng=random) -> Optional[Tuple[Terri
         reachable_sources = [
             src for src in state.territories
             if src.owner == state.current_player
-            and src.regiments > 1
+            and get_ai_movable_regiments(state, src) > 0
             and src.id != border.id
             and regles.can_move_between(state, src, border)
         ]
-        movable_total = sum(src.regiments - 1 for src in reachable_sources)
+        movable_total = sum(get_ai_movable_regiments(state, src) for src in reachable_sources)
         if behavior == "aggressive":
             score = (movable_total, target_enemy.regiments, -border.regiments, -border.id)
         elif behavior == "defensive":
@@ -499,15 +507,23 @@ def compute_ai_move_target(state: GameState, rng=random) -> Optional[Tuple[Terri
     return target_enemy, best_border[1]
 
 
+def get_ai_movable_regiments(state: GameState, src: Territory) -> int:
+    """Ce qu'une IA peut retirer d'un territoire sans le degarnir : tout
+    sauf un regiment, et sauf la garnison voulue sur un territoire cle."""
+    return max(0, src.regiments - regles.get_ai_garrison_target(state, src, state.current_player))
+
+
 def compute_ai_move_sources(state: GameState, border_id: int) -> List[Tuple[Territory, int]]:
     candidates: List[Tuple[Tuple[int, int, int], Territory, int]] = []
     for src in state.territories:
         if src.owner != state.current_player or src.regiments <= 1 or src.id == border_id:
             continue
+        movable = get_ai_movable_regiments(state, src)
+        if movable <= 0:
+            continue
         path = shortest_owned_path(state, src.id, border_id, state.current_player)
         if path is None:
             continue
-        movable = src.regiments - 1
         distance = len(path) - 1
         score = (movable, -distance, -src.id)
         candidates.append((score, src, movable))
@@ -524,20 +540,102 @@ class AiMoveReport:
     border_id: int
     target_enemy_id: int
     used_sources: List[str] = field(default_factory=list)
+    # Territoires cles regarnis avant la concentration offensive.
+    defended: List[str] = field(default_factory=list)
+
+
+def _move_regiments(state: GameState, border: Territory, budget: int) -> Tuple[int, List[str]]:
+    """Achemine jusqu'a ``budget`` regiments vers ``border``, sources les
+    mieux garnies d'abord, sans degarnir aucun territoire cle."""
+    move_limit = regles.get_end_turn_move_limit(state)
+    moved = 0
+    used_sources: List[str] = []
+    for src, movable in compute_ai_move_sources(state, border.id):
+        if moved >= budget or state.turn_move_count >= move_limit:
+            break
+        moved_from_source = 0
+        while (
+            moved_from_source < movable and moved < budget
+            and state.turn_move_count < move_limit and src.regiments > 1
+        ):
+            ok, _code = regles.move_one_regiment(state, src, border)
+            if not ok:
+                break
+            moved_from_source += 1
+            moved += 1
+        if moved_from_source > 0:
+            used_sources.append(f"{src.name} ({moved_from_source})")
+    return moved, used_sources
+
+
+def execute_ai_defensive_moves(state: GameState) -> List[Tuple[Territory, int, List[str]]]:
+    """Regarnit les territoires cles menaces avant toute concentration.
+
+    Dans l'ordre d'importance (capitale, puis +3/+5/mine de diamant, puis
+    merveille), chaque territoire cle qui ne depasse pas ce que ses voisins
+    peuvent lancer contre lui recoit des regiments pris ailleurs, jusqu'a
+    combler l'ecart ou epuiser les deplacements du tour.
+    """
+    player = state.current_player
+    exposed = []
+    for terr in state.territories:
+        if terr.owner != player:
+            continue
+        importance = regles.get_ai_territory_importance(state, terr.id, player)
+        if importance <= 0:
+            continue
+        deficit = regles.get_ai_garrison_deficit(state, terr, player)
+        if deficit > 0:
+            exposed.append((-importance, -deficit, terr.id, terr))
+    exposed.sort(key=lambda item: item[:3])
+    reports = []
+    for _, _, _, terr in exposed:
+        if state.turn_move_count >= regles.get_end_turn_move_limit(state):
+            break
+        deficit = regles.get_ai_garrison_deficit(state, terr, player)
+        if deficit <= 0:
+            continue
+        moved, used_sources = _move_regiments(state, terr, deficit)
+        if moved > 0:
+            reports.append((terr, moved, used_sources))
+    return reports
+
+
+def _strongest_hostile_neighbor(state: GameState, terr: Territory) -> Territory:
+    hostile = [
+        state.territories[n] for n in terr.neighbors
+        if state.territories[n].owner != state.current_player
+    ]
+    if not hostile:
+        return terr
+    return max(hostile, key=lambda t: (t.regiments, -t.id))
 
 
 def execute_ai_move_phase(state: GameState, rng=random) -> Optional[AiMoveReport]:
     move_limit = regles.get_end_turn_move_limit(state)
     if state.turn_move_count >= move_limit:
         return None
+    defense = execute_ai_defensive_moves(state)
+    defended = [f"{terr.name} (+{count})" for terr, count, _ in defense]
+    defense_report = None
+    if defense:
+        first, _count, first_sources = defense[0]
+        defense_report = AiMoveReport(
+            sum(count for _, count, _ in defense), first.id,
+            _strongest_hostile_neighbor(state, first).id,
+            [source for _, _, sources in defense for source in sources],
+            defended,
+        )
+    if state.turn_move_count >= move_limit:
+        return defense_report
     move_target = compute_ai_move_target(state, rng)
     if move_target is None:
-        return None
+        return defense_report
 
     target_enemy, border = move_target
     sources = compute_ai_move_sources(state, border.id)
     if not sources:
-        return None
+        return defense_report
 
     moved = 0
     used_sources: List[str] = []
@@ -558,5 +656,5 @@ def execute_ai_move_phase(state: GameState, rng=random) -> Optional[AiMoveReport
             used_sources.append(f"{src.name} ({moved_from_source})")
 
     if moved <= 0:
-        return None
-    return AiMoveReport(moved, border.id, target_enemy.id, used_sources)
+        return defense_report
+    return AiMoveReport(moved, border.id, target_enemy.id, used_sources, defended)

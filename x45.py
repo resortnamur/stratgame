@@ -10523,8 +10523,10 @@ class GraphicalGame:
         sources_text = ", ".join(report.used_sources[:3])
         if len(report.used_sources) > 3:
             sources_text += ", ..."
+        defended = getattr(report, "defended", None) or []
+        defended_text = f" Territoires cles regarnis : {', '.join(defended)}." if defended else ""
         self.show_message(
-            f"Ordinateur J{self.current_player + 1} ({self.get_ai_profile_label(self.current_player)}): {report.moved} regiment(s) deplaces vers {border.name}, au contact de {target_enemy.name} ({target_enemy.regiments} regiments). Sources: {sources_text}.",
+            f"Ordinateur J{self.current_player + 1} ({self.get_ai_profile_label(self.current_player)}): {report.moved} regiment(s) deplaces vers {border.name}, au contact de {target_enemy.name} ({target_enemy.regiments} regiments). Sources: {sources_text}.{defended_text}",
             max(1, self.get_ai_action_delay_ms() - 100),
         )
         return True

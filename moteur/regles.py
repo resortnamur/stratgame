@@ -7714,6 +7714,74 @@ def get_ai_territory_threat(state: GameState, territory: Territory, player: int)
     return threat
 
 
+# Territoires cles d'une IA, par ordre d'importance (regle dictee le
+# 02/12/2026) : la capitale, puis les territoires +3, +5 ou a mine de
+# diamant, puis ceux qui portent une merveille.
+AI_IMPORTANCE_CAPITAL = 3
+AI_IMPORTANCE_RESOURCE = 2
+AI_IMPORTANCE_WONDER = 1
+
+
+def get_ai_territory_importance(state: GameState, territory_id: int, player: int) -> int:
+    """0 pour un territoire ordinaire, sinon son rang (3 = capitale)."""
+    if not (0 <= territory_id < len(state.territories)):
+        return 0
+    if is_player_own_capital(state, territory_id, player):
+        return AI_IMPORTANCE_CAPITAL
+    territory = state.territories[territory_id]
+    wonder_type = get_wonder_type_at_territory(state, territory_id)
+    if (
+        territory.reinforcement_bonus in (3, 5)
+        or territory_id in state.precious_mineral_mine_ids
+        or wonder_type == "diamond_chasm"
+    ):
+        return AI_IMPORTANCE_RESOURCE
+    if wonder_type is not None:
+        return AI_IMPORTANCE_WONDER
+    return 0
+
+
+def get_ai_attack_force_threat(
+    state: GameState, territory: Territory, player: int, exclude_ids=(),
+) -> int:
+    """Ce que les voisins hostiles peuvent reellement lancer contre ce territoire.
+
+    Meme filtre que ``get_ai_territory_threat``, mais un territoire ne peut
+    engager que ses regiments moins celui qui reste en garnison : un voisin
+    a un seul regiment ne menace rien. ``exclude_ids`` ecarte les voisins
+    qu'on s'apprete a conquerir.
+    """
+    threat = 0
+    for neighbor_id in territory.neighbors:
+        if neighbor_id in exclude_ids or not (0 <= neighbor_id < len(state.territories)):
+            continue
+        neighbor = state.territories[neighbor_id]
+        if neighbor.owner == player or neighbor.owner < 0:
+            continue
+        if is_onu_player(state, neighbor.owner) or is_sanctuary_territory(state, neighbor.id):
+            continue
+        if is_attack_blocked_by_alliance(state, neighbor.owner, player):
+            continue
+        threat += max(0, neighbor.regiments - 1)
+    return threat
+
+
+def get_ai_garrison_target(state: GameState, territory: Territory, player: int) -> int:
+    """La garnison qu'une IA veut garder sur ce territoire.
+
+    Un territoire cle doit depasser ce que ses voisins peuvent lancer contre
+    lui ; un territoire ordinaire n'a besoin que de son regiment de garde.
+    """
+    if get_ai_territory_importance(state, territory.id, player) <= 0:
+        return 1
+    threat = get_ai_attack_force_threat(state, territory, player)
+    return threat + 1 if threat > 0 else 1
+
+
+def get_ai_garrison_deficit(state: GameState, territory: Territory, player: int) -> int:
+    return max(0, get_ai_garrison_target(state, territory, player) - territory.regiments)
+
+
 def add_regular_ai_mercenaries(state: GameState, owned: List[Territory], quantity: int, rng=random) -> None:
     """Repartit les mercenaires achetes la ou ils serviront.
 
@@ -7742,6 +7810,25 @@ def add_regular_ai_mercenaries(state: GameState, owned: List[Territory], quantit
     # Un depart tire une fois pour toutes : deux frontieres aussi menacees
     # l'une que l'autre ne se renforcent pas toujours dans le meme ordre.
     tiebreak = {terr.id: rng.random() for terr in frontline}
+    # D'abord les territoires cles sous-garnis, dans l'ordre d'importance
+    # (capitale, puis +3/+5/mine de diamant, puis merveille) : chacun est
+    # remis au-dessus de ce que ses voisins peuvent lancer contre lui.
+    importance = {
+        terr.id: get_ai_territory_importance(state, terr.id, terr.owner) for terr in frontline
+    }
+    key_territories = [terr for terr in frontline if importance[terr.id] > 0]
+    while quantity > 0 and key_territories:
+        deficits = {
+            terr.id: get_ai_garrison_deficit(state, terr, terr.owner) for terr in key_territories
+        }
+        exposed = [terr for terr in key_territories if deficits[terr.id] > 0]
+        if not exposed:
+            break
+        target = max(exposed, key=lambda terr: (
+            importance[terr.id], deficits[terr.id], tiebreak[terr.id],
+        ))
+        target.regiments += 1
+        quantity -= 1
     for _ in range(quantity):
         target = max(frontline, key=lambda terr: (
             threats[terr.id] - terr.regiments, threats[terr.id], tiebreak[terr.id],
@@ -8025,6 +8112,95 @@ def find_ai_wonder_purchase(
         get_wonder_cost(state, player, wonder_type),
         lambda terr=target, kind=wonder_type: build_wonder(state, terr.id, kind),
     )
+
+
+AI_FORGE_BRIDGES_PER_TURN = 2
+
+
+def choose_ai_forge_bridge_targets(
+    state: GameState, player: int, cell_width: float, cell_height: float,
+) -> List[int]:
+    """Les rives que l'IA maitresse de la Forge de Dedale veut relier.
+
+    Les ponts partant du territoire de la Forge sont gratuits pour son
+    controleur. L'IA en jette deux sortes, et seulement celles-la :
+    - vers un de ses territoires qu'elle ne peut pas rejoindre par la terre
+      (ses troupes circulent alors entre les deux) ;
+    - vers un territoire attaquable plus faible que la garnison de la Forge
+      (une proie, que la Forge ne doit pas craindre en retour).
+    Jamais vers un adversaire plus fort : le pont exposerait la merveille.
+    Le classement : les territoires cles d'abord, puis la jonction de ses
+    terres, puis la proie la plus faible.
+    """
+    forge_id = state.wonder_territories.get("daedalus_forge")
+    if forge_id is None or not (0 <= forge_id < len(state.territories)):
+        return []
+    forge = state.territories[forge_id]
+    if forge.owner != player or get_wonder_controller(state, "daedalus_forge") != player:
+        return []
+    if cell_width is None or cell_height is None or cell_width <= 0 or cell_height <= 0:
+        return []
+    ranked = []
+    for other in state.territories:
+        if other.id == forge_id or other.id in forge.neighbors:
+            continue
+        if tuple(sorted((forge_id, other.id))) in state.bridge_links:
+            continue
+        if other.owner == player:
+            if can_move_between(state, forge, other):
+                continue
+            kind = 1
+        else:
+            if other.owner < 0 or is_onu_player(state, other.owner):
+                continue
+            if is_sanctuary_territory(state, other.id) or is_submitted_territory(state, other.id):
+                continue
+            if is_attack_blocked_by_alliance(state, player, other.owner):
+                continue
+            if is_territory_protected_from_ai_attacks(state, other.id):
+                continue
+            if other.regiments >= forge.regiments - 1:
+                continue
+            kind = 0
+        if find_bridge_connection_points(state, forge_id, other.id, cell_width, cell_height) is None:
+            continue
+        ranked.append((
+            get_ai_territory_importance(state, other.id, other.owner) if other.owner == player
+            else (1 if get_ai_territory_importance(state, other.id, other.owner) > 0 else 0),
+            kind,
+            -other.regiments,
+            -other.id,
+            other.id,
+        ))
+    ranked.sort(reverse=True)
+    return [item[-1] for item in ranked]
+
+
+def build_ai_forge_bridges(
+    state: GameState, player: int, cell_width: float, cell_height: float,
+) -> List[str]:
+    """Jette les ponts gratuits de la Forge de Dedale pour une IA (au plus
+    ``AI_FORGE_BRIDGES_PER_TURN`` par tour)."""
+    messages: List[str] = []
+    for _ in range(AI_FORGE_BRIDGES_PER_TURN):
+        targets = choose_ai_forge_bridge_targets(state, player, cell_width, cell_height)
+        if not targets:
+            break
+        forge_id = state.wonder_territories["daedalus_forge"]
+        key = tuple(sorted((forge_id, targets[0])))
+        points = find_bridge_connection_points(state, key[0], key[1], cell_width, cell_height)
+        if points is None:
+            break
+        add_bridge(state, key, points)
+        message = (
+            f"Tour {state.turn}: J{player + 1} construit un pont entre "
+            f"{state.territories[key[0]].name} et {state.territories[key[1]].name} "
+            f"gratuitement (Forge de Dedale)."
+        )
+        record_major_event(state, message)
+        record_replay_snapshot(state, message, force=True)
+        messages.append(message)
+    return messages
 
 
 def count_component_universities(state: GameState, territory_ids: List[int]) -> int:
@@ -8314,6 +8490,19 @@ def execute_ai_economic_actions(
         return 0
     if is_colonized_player(state, player):
         return 0
+    # Les ponts de la Forge de Dedale ne coutent rien : ils passent avant
+    # tout achat, et l'epargne pour une merveille ne les retarde pas.
+    forge_bridges = (
+        len(build_ai_forge_bridges(state, player, cell_width, cell_height))
+        if cell_width and cell_height else 0
+    )
+    return forge_bridges + _execute_ai_purchases(state, player, rng, cell_width, cell_height)
+
+
+def _execute_ai_purchases(
+    state: GameState, player: int, rng=random,
+    cell_width: Optional[float] = None, cell_height: Optional[float] = None,
+) -> int:
     if is_commercial_city_player(state, player):
         return execute_commercial_city_economic_actions(state, player, rng)
     ensure_player_economy(state, player)
