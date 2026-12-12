@@ -289,6 +289,11 @@ AI_NATIONAL_RELIGION_VICTORY_RATIO = 0.75
 MAX_REINFORCEMENTS_PER_TURN = 10
 MAX_REINFORCEMENT_ELIGIBLE_REGIMENTS = 120
 MAX_REINFORCEMENT_ELIGIBLE_REGIMENTS_WITH_BONUS_5 = 200
+# Regle dictee le 12/12/2026 : dans aucun cas de figure un joueur ne finit son
+# tour sans renfort. Plafond de regiments atteint, colonisation, renforts tous
+# convertis en ecus par les universites : il recoit malgre tout au moins ce
+# nombre de regiments, poses en regiments (jamais convertis).
+MIN_REINFORCEMENT_REGIMENTS_PER_TURN = 1
 AI_REINFORCEMENT_BONUS_STAGES = (
     (33, 1),
     (41, 2),
@@ -1804,8 +1809,14 @@ def place_end_turn_reinforcement(state: GameState, terr: Territory, player: int)
     en regiments meme sous une universite — elle ne doit pas le condamner en
     asphyxiant sa seule source de troupes. Et la capitale du joueur (ordinaire
     ou marchande) garde toujours ses renforts militaires, universite ou non.
+    Regle dictee le 12/12/2026 : la ville en paradis fiscal aussi, meme
+    quand elle n'est pas la capitale.
     """
-    if terr.id in state.university_territory_ids and not is_player_own_capital(state, terr.id, player):
+    exempt = (
+        is_player_own_capital(state, terr.id, player)
+        or terr.id in get_player_tax_haven_capital_ids(state, player)
+    )
+    if terr.id in state.university_territory_ids and not exempt:
         owned_count = sum(1 for t in state.territories if t.owner == player)
         if owned_count > 1:
             ensure_player_economy(state, player)
@@ -1815,26 +1826,35 @@ def place_end_turn_reinforcement(state: GameState, terr: Territory, player: int)
     return False
 
 
+def place_minimum_reinforcements(state: GameState, owned: List[Territory], rng=random) -> int:
+    """Pose le minimum garanti de regiments, sans conversion par universite."""
+    for _ in range(MIN_REINFORCEMENT_REGIMENTS_PER_TURN):
+        rng.choice(owned).regiments += 1
+    return MIN_REINFORCEMENT_REGIMENTS_PER_TURN
+
+
 def grant_reinforcements(state: GameState, player: int, rng=random) -> Optional[ReinforcementReport]:
     if is_onu_player(state, player):
         return None
-    if is_colonized_player(state, player):
-        return ReinforcementReport(
-            "colonisation",
-            f"Joueur {player + 1}: aucun renfort tant que la colonisation dure.",
-        )
     owned = [t for t in state.territories if t.owner == player]
     if not owned:
         return None
+    if is_colonized_player(state, player):
+        minimum = place_minimum_reinforcements(state, owned, rng)
+        return ReinforcementReport(
+            "colonisation",
+            f"Joueur {player + 1}: colonisation en cours, seulement {minimum} renfort(s) minimum garanti(s).",
+        )
     total_regiments = sum(max(0, terr.regiments) for terr in owned)
     regiment_limit = get_reinforcement_regiment_limit(state, player)
     if total_regiments >= regiment_limit:
+        minimum = place_minimum_reinforcements(state, owned, rng)
         # Sans boutique, il n'y a plus de mercenaires a proposer en secours.
         recours = "" if is_simple_mode(state) else " Mercenaires toujours achetables."
         return ReinforcementReport(
             "plafond",
-            f"Joueur {player + 1}: aucun renfort recu ({total_regiments} regiment(s), "
-            f"plafond {regiment_limit}).{recours}",
+            f"Joueur {player + 1}: plafond atteint ({total_regiments} regiment(s), "
+            f"plafond {regiment_limit}), {minimum} renfort(s) minimum garanti(s).{recours}",
         )
     controlled_territories = len(owned)
     ultra_owned = sum(1 for t in owned if t.reinforcement_bonus == 3)
@@ -1881,12 +1901,18 @@ def grant_reinforcements(state: GameState, player: int, rng=random) -> Optional[
     )
     fortress_text = f", dont {fortress_reinforcements} prioritaire(s) en forteresse" if fortress_reinforcements else ""
     university_text = f", {university_conversions} converti(s) en {university_conversions * 10} ecu(s) par universite" if university_conversions else ""
+    minimum_text = ""
+    if reinforcements - university_conversions < MIN_REINFORCEMENT_REGIMENTS_PER_TURN:
+        missing = MIN_REINFORCEMENT_REGIMENTS_PER_TURN - (reinforcements - university_conversions)
+        for _ in range(missing):
+            rng.choice(owned).regiments += 1
+        minimum_text = f", +{missing} regiment(s) minimum garanti(s)"
     return ReinforcementReport(
         "renforts",
         f"Joueur {player + 1}: {reinforcements} renforts recus ({base_reinforcements} pour "
         f"{controlled_territories} territoire(s) controle(s), arrondi superieur, plafond de base "
         f"{MAX_REINFORCEMENTS_PER_TURN}{bonus_text}{bonus_5_text}{religion_text}{ai_bonus_text}; "
-        f"{ultra_owned} territoire(s) +3, {bonus_5_owned} territoire(s) +5{fortress_text}{university_text}).",
+        f"{ultra_owned} territoire(s) +3, {bonus_5_owned} territoire(s) +5{fortress_text}{university_text}{minimum_text}).",
     )
 
 

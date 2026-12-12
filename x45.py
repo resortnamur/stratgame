@@ -8637,6 +8637,9 @@ class GraphicalGame:
         religious_bonus = self.get_religious_reinforcement_bonus(player)
         ai_bonus = self.get_ai_reinforcement_bonus(player)
         total = base + ultra_bonus + bonus_5_reinforcements + religious_bonus + ai_bonus if eligible else 0
+        # Jamais zero renfort : le minimum garanti vaut meme au plafond.
+        if owned:
+            total = max(total, moteur_regles.MIN_REINFORCEMENT_REGIMENTS_PER_TURN)
         return {
             "eligible": eligible,
             "regiments": total_regiments,
@@ -9092,7 +9095,7 @@ class GraphicalGame:
             )
         else:
             overview.append(
-                f"Renforts suspendus: {reinforcement['regiments']} regiments, plafond atteint ({reinforcement['regiment_limit']})"
+                f"Plafond atteint: {reinforcement['regiments']} regiments ({reinforcement['regiment_limit']}), renforts reduits au minimum garanti de {reinforcement['total']}"
             )
         overview.extend(self.get_empire_capital_lines(player))
 
